@@ -114,6 +114,7 @@ public class RecorderService extends Service {
         int vTrack = -1;
         int aTrack = -1;
         volatile boolean stop;
+        volatile boolean videoFirst;
         Thread vt;
         Thread at;
         long vBase = -1;
@@ -364,7 +365,8 @@ public class RecorderService extends Service {
             af.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
             ac.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             ac.start();
-            rec.startRecording();
+            // v1.1: 这里不立刻 startRecording，等视频首帧出现后再开始收音，
+            // 否则音频会提前 1 秒多，录出来音轨比视频轨长（结尾画面停住声音还在）。
             p.record = rec;
             p.aCodec = ac;
             return true;
@@ -479,6 +481,7 @@ public class RecorderService extends Service {
                     ByteBuffer b = c.getOutputBuffer(idx);
                     if (b != null && info.size > 0
                             && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        if (!p.videoFirst) p.videoFirst = true;
                         writeSample(p, false, b, info);
                     }
                     c.releaseOutputBuffer(idx, false);
@@ -514,6 +517,18 @@ public class RecorderService extends Service {
         boolean eos = false;
         boolean eosSent = false;
         long deadline = -1;
+        // v1.1: 与视频首帧对齐——等第一帧视频真正出来再开始收音，最多等 3 秒
+        long waitStart = SystemClock.elapsedRealtime();
+        while (!p.videoFirst && !p.stop && SystemClock.elapsedRealtime() - waitStart < 3000) {
+            sleep(5);
+        }
+        if (p.stop) return;
+        try {
+            rec.startRecording();
+        } catch (Throwable t) {
+            Log.w(TAG, "audio start failed: " + t);
+            return;
+        }
         while (!eos) {
             try {
                 if (!p.stop) {
