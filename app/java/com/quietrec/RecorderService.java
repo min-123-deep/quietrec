@@ -35,6 +35,9 @@ import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -94,6 +97,77 @@ public class RecorderService extends Service {
             }
         }
     };
+
+    private File logFile;
+    private final Object logLock = new Object();
+    private final StringBuilder logBuf = new StringBuilder();
+
+    /** 把关键事件追加写到 App 外部目录 recorder.log，方便在电脑上用工具排查。 */
+    private void log(String msg) {
+        Log.i(TAG, msg);
+        try {
+            synchronized (logLock) {
+                if (logBuf.length() > 200_000) logBuf.delete(0, 100_000);
+                logBuf.append(new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date()))
+                        .append(" ").append(msg).append("\n");
+            }
+            if (logFile == null) {
+                File dir = getExternalFilesDir(null);
+                if (dir != null) logFile = new File(dir, "recorder.log");
+            }
+            if (logFile != null) {
+                synchronized (logLock) {
+                    try {
+                        if (logFile.length() > 512 * 1024) logFile.delete();
+                    } catch (Throwable ignore) {
+                    }
+                    FileOutputStream fos = new FileOutputStream(logFile, true);
+                    try {
+                        String line = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+                                .format(new Date()) + " " + msg + "\n";
+                        fos.write(line.getBytes("UTF-8"));
+                    } finally {
+                        try {
+                            fos.close();
+                        } catch (Throwable ignore) {
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 把日志导出到 下载/DSH-Go/quietrec-log.txt（MediaStore，无需存储权限）。 */
+    private void exportLog() {
+        try {
+            String data;
+            synchronized (logLock) {
+                data = logBuf.toString();
+            }
+            if (data.length() == 0) return;
+            try {
+                cr.delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
+                                + MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                        new String[]{"quietrec-log.txt", "Download/DSH-Go/"});
+            } catch (Throwable ignore) {
+            }
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "quietrec-log.txt");
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/DSH-Go");
+            Uri u = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (u == null) return;
+            OutputStream os = cr.openOutputStream(u);
+            if (os != null) {
+                os.write(data.getBytes("UTF-8"));
+                os.close();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "exportLog: " + t);
+        }
+    }
 
     /** 一条"录制管线"：一次开始/一次旋转重建 = 一个新文件。 */
     private static final class Pipeline {
@@ -161,6 +235,7 @@ public class RecorderService extends Service {
     private void begin(Intent it) {
         quality = it.getIntExtra(EXTRA_QUALITY, 1);
         audioWanted = it.getBooleanExtra(EXTRA_AUDIO, true);
+        log("begin quality=" + quality + " audio=" + audioWanted);
         int code = it.getIntExtra(EXTRA_CODE, Activity.RESULT_OK);
         Intent data = it.getParcelableExtra(EXTRA_DATA);
         try {
@@ -180,10 +255,13 @@ public class RecorderService extends Service {
             startElapsed = SystemClock.elapsedRealtime();
             recording = true;
             lastMessage = "录制中 · " + lastFile;
+            log("recording started, file=" + lastFile);
             ui.post(ticker);
             broadcast();
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
+            log("begin FAILED: " + Log.getStackTraceString(t));
+            exportLog();
             recording = false;
             lastMessage = "启动失败：" + t.getClass().getSimpleName();
             try {
@@ -203,11 +281,14 @@ public class RecorderService extends Service {
             stopSelf();
             return;
         }
+        log("stopRecording (was recording=" + recording + ")");
         recording = false;
         stopPipeline(false, true);
         releaseProjection();
         ui.removeCallbacks(ticker);
         lastMessage = "已保存 · " + lastFile;
+        log("stopped, saved=" + lastFile);
+        exportLog();
         broadcast();
         stopForeground(true);
         stopSelf();
@@ -242,6 +323,7 @@ public class RecorderService extends Service {
         p.dpi = g[2];
         p.fps = g[3];
         p.br = g[4];
+        log("pipeline start " + p.w + "x" + p.h + " dpi=" + p.dpi + " fps=" + p.fps + " br=" + p.br);
         try {
             createMuxer(p);
             createVideoCodec(p);
@@ -266,8 +348,10 @@ public class RecorderService extends Service {
             curW = p.w;
             curH = p.h;
             curDpi = p.dpi;
+            log("pipeline ready file=" + lastFile);
         } catch (Throwable t) {
             Log.e(TAG, "pipeline failed", t);
+            log("pipeline FAILED: " + Log.getStackTraceString(t));
             p.stop = true;
             join(p.vt, 1200);
             join(p.at, 800);
@@ -452,6 +536,8 @@ public class RecorderService extends Service {
         } catch (Throwable t) {
             Log.w(TAG, "finalize: " + t);
         }
+        log("finishFile uri=" + p.uri + " started=" + p.started + " usable=" + usable
+                + " video=" + (p.lastV / 1000) + "ms audio=" + (p.lastA / 1000) + "ms");
         p.uri = null;
         p.started = false;
         p.vReady = false;
@@ -466,6 +552,8 @@ public class RecorderService extends Service {
         boolean eos = false;
         boolean eosSent = false;
         long deadline = -1;
+        long lastFrameAt = SystemClock.elapsedRealtime();
+        boolean stallWarned = false;
         while (!eos) {
             try {
                 int idx = c.dequeueOutputBuffer(info, 15000);
@@ -481,12 +569,22 @@ public class RecorderService extends Service {
                     ByteBuffer b = c.getOutputBuffer(idx);
                     if (b != null && info.size > 0
                             && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        if (!p.videoFirst) p.videoFirst = true;
+                        if (!p.videoFirst) {
+                            p.videoFirst = true;
+                            log("first video frame");
+                        }
+                        lastFrameAt = SystemClock.elapsedRealtime();
+                        stallWarned = false;
                         writeSample(p, false, b, info);
                     }
                     c.releaseOutputBuffer(idx, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true;
                     continue;
+                }
+                if (!p.stop && !stallWarned
+                        && SystemClock.elapsedRealtime() - lastFrameAt > 5000) {
+                    stallWarned = true;
+                    log("WARN no video frames for 5s (display may be off or capture paused)");
                 }
                 if (p.stop) {
                     if (!eosSent) {
@@ -502,8 +600,21 @@ public class RecorderService extends Service {
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "videoLoop: " + t, t);
+                log("videoLoop ERROR: " + Log.getStackTraceString(t));
                 break;
             }
+        }
+        log("videoLoop exit eos=" + eos + " stop=" + p.stop);
+        if (!eos && !p.stop) {
+            log("videoLoop unexpected end -> auto stop");
+            ui.post(new Runnable() {
+                public void run() {
+                    if (recording) {
+                        lastMessage = "画面编码异常，已自动停止";
+                        stopRecording();
+                    }
+                }
+            });
         }
     }
 
@@ -523,10 +634,13 @@ public class RecorderService extends Service {
             sleep(5);
         }
         if (p.stop) return;
+        if (!p.videoFirst) log("audio wait timeout, start anyway");
         try {
             rec.startRecording();
+            log("audio recording started (waited " + (SystemClock.elapsedRealtime() - waitStart) + "ms)");
         } catch (Throwable t) {
             Log.w(TAG, "audio start failed: " + t);
+            log("audio start failed: " + t);
             return;
         }
         while (!eos) {
@@ -586,9 +700,11 @@ public class RecorderService extends Service {
                 if (p.stop && eosSent && SystemClock.elapsedRealtime() > deadline) break;
             } catch (Throwable t) {
                 Log.e(TAG, "audioLoop: " + t, t);
+                log("audioLoop ERROR: " + Log.getStackTraceString(t));
                 break;
             }
         }
+        log("audioLoop exit stop=" + p.stop);
     }
 
     private static void sleep(long ms) {
@@ -713,6 +829,7 @@ public class RecorderService extends Service {
         public void run() {
             if (!recording || restarting) return;
             int[] g = geometry();
+            log("rotationCheck geometry=" + g[0] + "x" + g[1] + " cur=" + curW + "x" + curH);
             if (g[0] == curW && g[1] == curH) return;
             restarting = true;
             lastMessage = "屏幕方向变化，正在切换…";
@@ -730,6 +847,7 @@ public class RecorderService extends Service {
 
         public void onDisplayChanged(int displayId) {
             if (displayId != Display.DEFAULT_DISPLAY) return;
+            log("displayChanged id=" + displayId + " recording=" + recording);
             if (!recording || restarting) return;
             // 旋转事件有时早于实际分辨率变化，延迟一点再比对
             ui.removeCallbacks(rotationCheck);
@@ -738,13 +856,16 @@ public class RecorderService extends Service {
     };
 
     private void doRestart() {
+        log("doRestart begin");
         try {
             stopPipeline(false, false);
             startPipeline();
             lastMessage = "录制中 · " + lastFile;
+            log("doRestart done file=" + lastFile);
             broadcast();
         } catch (Throwable t) {
             Log.e(TAG, "restart failed", t);
+            log("doRestart FAILED: " + Log.getStackTraceString(t));
             recording = false;
             lastMessage = "切换方向失败，录制已停止";
             try {
@@ -855,6 +976,7 @@ public class RecorderService extends Service {
         } catch (Throwable ignore) {
         }
         ui.removeCallbacks(ticker);
+        exportLog();
         super.onDestroy();
     }
 

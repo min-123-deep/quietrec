@@ -73,7 +73,7 @@ $QEMU "$BT/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 "$BT/apksigner" verify --min-sdk-version 29 "$OUT/quietrec.apk"
 
 mkdir -p /sdcard/Download/DSH-Go
-VERSION=1.1
+VERSION=1.3
 cp "$OUT/quietrec.apk" "$OUT/quietrec-${VERSION}.apk"
 cp "$OUT/quietrec.apk" "/sdcard/Download/DSH-Go/静录-${VERSION}.apk"
 ls -lh "$OUT/quietrec.apk" "/sdcard/Download/DSH-Go/静录-${VERSION}.apk"

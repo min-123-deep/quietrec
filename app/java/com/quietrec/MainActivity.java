@@ -12,6 +12,7 @@ import android.graphics.Point;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -299,7 +300,16 @@ public class MainActivity extends Activity {
 
     private void startCaptureFlow() {
         try {
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= 34) {
+                // v1.3: Android 14+ 默认可能只让用户选“单个应用”，那样切到别的 App 画面就停了。
+                // 显式要求“整个屏幕”，后台录制才不会被中断。
+                intent = mpm.createScreenCaptureIntent(
+                        MediaProjectionConfig.createConfigForDefaultDisplay());
+            } else {
+                intent = mpm.createScreenCaptureIntent();
+            }
+            startActivityForResult(intent, REQ_CAPTURE);
         } catch (Throwable t) {
             toast("无法请求录屏授权：" + t.getMessage());
         }
